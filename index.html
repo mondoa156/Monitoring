@@ -35,6 +35,12 @@ input[type=range]{width:100%}select{background:#34465e;color:white;padding:10px;
   <div class="row" style="margin-top:12px">
     <button id="start">Start camera</button><button id="stop" class="secondary" disabled>Stop</button>
   </div>
+  <div class="row" style="margin-top:12px">
+    <div><div class="small">Rear camera torch</div><div class="status" id="torchStatus">Unavailable until camera starts</div></div>
+    <button id="torch" class="secondary" disabled>Turn torch on</button>
+  </div>
+  <p class="small">Safari may support torch ON/OFF on some iPhones. Adjustable LED intensity is not exposed reliably by iOS Safari, so this app cannot provide a genuine brightness slider.</p>
+  <p class="small">Avoid shining the LED directly at your baby. Prefer indirect room lighting.</p>
   <p class="small">Use the rear camera. Mount the phone securely outside the crib, keep it away from the baby, and connect it to power. Keep the Safari screen open.</p>
 </section>
 <section class="panel">
@@ -47,6 +53,16 @@ input[type=range]{width:100%}select{background:#34465e;color:white;padding:10px;
   <div class="row"><button id="test" class="secondary">Test sound</button><button id="silence" class="danger" disabled>Silence alarm</button></div>
 </section>
 <section class="panel">
+  <div class="small">Movement activity — rolling 60 seconds</div>
+  <canvas id="movementChart" width="600" height="220" role="img" aria-label="Movement intensity over the last 60 seconds" style="width:100%;height:auto;display:block;margin-top:10px;background:#111c2b;border-radius:10px"></canvas>
+  <div class="row" style="margin-top:12px">
+    <div><div class="small">Current intensity</div><div class="stat" id="intensity">0%</div></div>
+    <div><div class="small">Events / second</div><div class="stat" id="frequency">0.0</div></div>
+    <div><div class="small">Events / 10 sec</div><div class="stat" id="events10">0</div></div>
+  </div>
+  <p class="small">Intensity is the percentage of sampled image areas that changed between frames. Frequency counts detector threshold crossings. These are relative image-change statistics, not validated measurements of physical movement, breathing, or health. Lighting, shadows, camera shake, and noise can affect them.</p>
+</section>
+<section class="panel">
   <div class="small">Monitoring notes</div>
   <p class="small">The detector compares consecutive low-resolution frames across the full image. It can miss subtle movement and can be triggered by shadows or lighting changes. It stops if Safari is closed, the phone locks, the camera is interrupted, or iOS suspends the page. Keep the phone awake and check the camera connection regularly.</p>
 </section>
@@ -55,7 +71,7 @@ input[type=range]{width:100%}select{background:#34465e;color:white;padding:10px;
 <script>
 const video=document.querySelector('#video'), canvas=document.querySelector('#canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true});
 const $=id=>document.getElementById(id);
-let stream=null, running=false, previous=null, lastMotion=0, raf=0, alarm=false, audio=null, wakeLock=null;
+let stream=null, running=false, previous=null, lastMotion=0, raf=0, alarm=false, audio=null, wakeLock=null, torchOn=false, videoTrack=null, movementEvents=[], intensitySamples=[], lastEventAt=0, lastChartDraw=0;
 const now=()=>performance.now();
 function setStatus(s,kind=''){ $('status').textContent=s; $('dot').className='dot '+kind; }
 function soundAlarm(){
@@ -66,6 +82,29 @@ function soundAlarm(){
 }
 function silence(){alarm=false;$('silence').disabled=true;document.querySelector('.panel:nth-of-type(2)').classList.remove('alert');try{if(audio?._osc){audio._osc.stop();audio._osc=null}}catch(e){} if(navigator.vibrate)navigator.vibrate(0);}
 function beepTest(){try{audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume();let o=audio.createOscillator(),g=audio.createGain();o.frequency.value=700;g.gain.value=.15;o.connect(g);g.connect(audio.destination);o.start();o.stop(audio.currentTime+.35)}catch(e){alert('Sound could not start. Check silent mode and volume.');}}
+function drawMovementChart(){
+ const c=$('movementChart'),g=c.getContext('2d'),w=c.width,h=c.height;
+ const L=44,R=12,T=12,B=28,GW=w-L-R,GH=h-T-B;
+ g.clearRect(0,0,w,h);g.fillStyle='#111c2b';g.fillRect(0,0,w,h);
+ g.font='12px sans-serif';g.lineWidth=1;g.strokeStyle='#34465e';g.fillStyle='#a9b8ca';
+ for(let i=0;i<=4;i++){const y=T+GH*i/4;g.beginPath();g.moveTo(L,y);g.lineTo(w-R,y);g.stroke();g.fillText(String(100-i*25),7,y+4);}
+ for(let i=0;i<=6;i++){const x=L+GW*i/6;g.beginPath();g.moveTo(x,T);g.lineTo(x,T+GH);g.stroke();}
+ const t=now();g.strokeStyle='#42d392';g.lineWidth=2;g.beginPath();
+ let started=false;
+ for(const p of intensitySamples){const age=t-p.t;if(age<0||age>60000)continue;const x=L+GW*(1-age/60000),y=T+GH*(1-p.v/100);if(!started){g.moveTo(x,y);started=true;}else g.lineTo(x,y);}
+ g.stroke();g.fillStyle='#a9b8ca';g.fillText('60s ago',L,h-8);g.fillText('Now',w-R-28,h-8);
+}
+function updateMovementMetrics(score,eventDetected){
+ const t=now();
+ intensitySamples.push({t,v:Math.max(0,Math.min(100,score))});
+ intensitySamples=intensitySamples.filter(p=>t-p.t<=60000);
+ movementEvents=movementEvents.filter(x=>t-x<=60000);
+ if(eventDetected && t-lastEventAt>=180){movementEvents.push(t);lastEventAt=t;}
+ $('intensity').textContent=Math.round(score)+'%';
+ $('frequency').textContent=(movementEvents.filter(x=>t-x<=1000).length).toFixed(1);
+ $('events10').textContent=String(movementEvents.filter(x=>t-x<=10000).length);
+ if(t-lastChartDraw>=100){drawMovementChart();lastChartDraw=t;}
+}
 function analyze(){
  if(!running)return;
  if(video.readyState>=2){
@@ -74,7 +113,10 @@ function analyze(){
    let changed=0, total=0, step=4*4;
    if(previous){for(let i=0;i<data.length;i+=step){const d=Math.abs(data[i]-previous[i])+Math.abs(data[i+1]-previous[i+1])+Math.abs(data[i+2]-previous[i+2]);if(d>Number($('sensitivity').value)*3)changed++;total++;}}
    previous=new Uint8ClampedArray(data);
-   if(total && changed/total>0.012){lastMotion=now();$('last').textContent='Just now';}
+   const intensity=total?(changed/total)*100:0;
+   const movementDetected=!!(total && changed/total>0.012);
+   updateMovementMetrics(intensity,movementDetected);
+   if(movementDetected){lastMotion=now();$('last').textContent='Just now';}
    const elapsed=lastMotion?((now()-lastMotion)/1000):0;
    $('still').textContent=lastMotion?elapsed.toFixed(1)+' s':'Waiting';
    if(lastMotion && elapsed>=Number($('threshold').value)){setStatus('No image movement detected','red');soundAlarm();}
@@ -82,23 +124,43 @@ function analyze(){
  }
  raf=requestAnimationFrame(analyze);
 }
+async function setTorch(on){
+ if(!videoTrack){$('torchStatus').textContent='Start camera first';return;}
+ try{
+  const caps=videoTrack.getCapabilities?videoTrack.getCapabilities():{};
+  if(!('torch' in caps)){ $('torchStatus').textContent='Torch not supported by this browser/device'; $('torch').disabled=true; return; }
+  await videoTrack.applyConstraints({advanced:[{torch:!!on}]});
+  torchOn=!!on;
+  $('torch').textContent=torchOn?'Turn torch off':'Turn torch on';
+  $('torchStatus').textContent=torchOn?'Torch is on':'Torch is off';
+ }catch(e){
+  torchOn=false;
+  $('torchStatus').textContent='Could not control torch on this iPhone/Safari';
+  $('torch').disabled=true;
+ }
+}
 async function start(){
  try{
-  silence(); previous=null; lastMotion=now();
+  silence(); previous=null; movementEvents=[]; intensitySamples=[]; lastEventAt=0; lastChartDraw=0; drawMovementChart(); lastMotion=now();
   stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:360}}});
+  videoTrack=stream.getVideoTracks()[0];
+  const caps=videoTrack.getCapabilities?videoTrack.getCapabilities():{};
+  $('torch').disabled=!(caps && ('torch' in caps));
+  $('torchStatus').textContent=('torch' in caps)?'Available — currently off':'Not supported by this iPhone/Safari';
+  $('torch').textContent='Turn torch on';
   video.srcObject=stream; await video.play(); running=true;
   $('start').disabled=true;$('stop').disabled=false;setStatus('Camera active — detector running','green');
   if('wakeLock' in navigator){try{wakeLock=await navigator.wakeLock.request('screen')}catch(e){}}
   analyze();
  }catch(e){setStatus('Camera unavailable');alert('Could not start camera: '+e.message+'. Open this app from an HTTPS address and allow camera access.');}
 }
-function stop(){running=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;previous=null;if(wakeLock){wakeLock.release();wakeLock=null}silence();$('start').disabled=false;$('stop').disabled=true;setStatus('Monitoring stopped');$('still').textContent='—';}
-$('start').onclick=start;$('stop').onclick=stop;$('test').onclick=beepTest;$('silence').onclick=silence;
+function stop(){running=false;cancelAnimationFrame(raf);if(videoTrack && torchOn){try{videoTrack.applyConstraints({advanced:[{torch:false}]})}catch(e){}}torchOn=false;videoTrack=null;$('torch').disabled=true;$('torch').textContent='Turn torch on';$('torchStatus').textContent='Unavailable until camera starts';if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;previous=null;if(wakeLock){wakeLock.release();wakeLock=null}silence();$('start').disabled=false;$('stop').disabled=true;setStatus('Monitoring stopped');$('still').textContent='—';}
+$('start').onclick=start;$('stop').onclick=stop;$('torch').onclick=()=>setTorch(!torchOn);$('test').onclick=beepTest;$('silence').onclick=silence;
 $('threshold').oninput=e=>$('thresholdVal').textContent=e.target.value;
 $('sensitivity').oninput=e=>$('sensitivityVal').textContent=e.target.value;
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&running)setStatus('App not visible — monitoring may be paused','red');});
 window.addEventListener('pagehide',stop);
 if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
-setInterval(()=>$('clock').textContent=new Date().toLocaleTimeString(),1000);
+drawMovementChart(); setInterval(()=>$('clock').textContent=new Date().toLocaleTimeString(),1000);
 </script>
 </body></html>

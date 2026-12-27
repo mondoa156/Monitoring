@@ -1,9 +1,9 @@
 {
   "name": "Vitaliy Monitor",
-  "short_name": "Vitaliy Monitor",
+  "short_name": "Vitaliy",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#101827",
-  "theme_color": "#101827",
-  "icons": []
+  "theme_color": "#101827"
 }
