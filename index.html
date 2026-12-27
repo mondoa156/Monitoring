@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101827"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Vitaliy Monitor</title>
+<style>
+:root{color-scheme:dark;--bg:#101827;--panel:#1b293c;--muted:#a9b8ca;--green:#42d392;--red:#ff626d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f5f7fb;font:16px -apple-system,BlinkMacSystemFont,sans-serif;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
+main{max-width:620px;margin:auto;padding:20px 0 34px}h1{font-size:26px;margin:6px 0}p{color:var(--muted);line-height:1.45}.sub{font-size:13px}
+.panel{background:var(--panel);border-radius:16px;padding:16px;margin:14px 0}
+video{width:100%;display:block;background:#05080d;border-radius:12px;max-height:52vh;object-fit:contain}
+.row{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+button{border:0;border-radius:12px;padding:13px 16px;background:#d9e7f7;color:#102033;font-weight:700;font-size:15px}
+button.secondary{background:#34465e;color:white}button.danger{background:#a82f3a;color:white}
+button:disabled{opacity:.45}
+label{display:block;color:var(--muted);font-size:14px;margin:12px 0 6px}
+input[type=range]{width:100%}select{background:#34465e;color:white;padding:10px;border:0;border-radius:8px}
+.status{font-size:17px;font-weight:700}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#7c8797;margin-right:8px}
+.dot.green{background:var(--green)}.dot.red{background:var(--red)}
+.stat{font-variant-numeric:tabular-nums;font-size:24px;font-weight:700}
+.warning{border:1px solid #9a6b27;background:#332918;color:#ffe4ad;border-radius:12px;padding:12px;font-size:13px;line-height:1.45}
+.alert{background:#681f2b!important;outline:3px solid var(--red)}
+.small{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body><main>
+<div class="row"><div><h1>Vitaliy Monitor</h1><div class="sub">Experimental visual movement detector</div></div><div class="sub">LOCAL PROCESSING</div></div>
+<div class="warning"><b>Important:</b> This app detects changes in camera images, not breathing. It is not a medical monitor, cannot detect respiratory pauses reliably, and must never be used to decide whether a baby is safe. Follow safe-sleep guidance and maintain appropriate supervision.</div>
+<section class="panel">
+  <div class="row"><div class="status"><span id="dot" class="dot"></span><span id="status">Camera not started</span></div><div class="small" id="clock">—</div></div>
+  <video id="video" playsinline muted autoplay></video>
+  <div class="row" style="margin-top:12px">
+    <button id="start">Start camera</button><button id="stop" class="secondary" disabled>Stop</button>
+  </div>
+  <p class="small">Use the rear camera. Mount the phone securely outside the crib, keep it away from the baby, and connect it to power. Keep the Safari screen open.</p>
+</section>
+<section class="panel">
+  <div class="row"><div><div class="small">Last visual change</div><div class="stat" id="last">—</div></div><div><div class="small">Stillness timer</div><div class="stat" id="still">—</div></div></div>
+  <label for="threshold">Alert after no detected image movement</label>
+  <div class="row"><input id="threshold" type="range" min="3" max="30" value="3"><b><span id="thresholdVal">3</span> sec</b></div>
+  <label for="sensitivity">Movement sensitivity</label>
+  <div class="row"><input id="sensitivity" type="range" min="2" max="30" value="10"><b><span id="sensitivityVal">10</span></b></div>
+  <p class="small">Higher sensitivity detects smaller image changes but may create more false alerts from lighting, compression, or camera noise. This is not a validated movement or breathing algorithm.</p>
+  <div class="row"><button id="test" class="secondary">Test sound</button><button id="silence" class="danger" disabled>Silence alarm</button></div>
+</section>
+<section class="panel">
+  <div class="small">Monitoring notes</div>
+  <p class="small">The detector compares consecutive low-resolution frames across the full image. It can miss subtle movement and can be triggered by shadows or lighting changes. It stops if Safari is closed, the phone locks, the camera is interrupted, or iOS suspends the page. Keep the phone awake and check the camera connection regularly.</p>
+</section>
+<canvas id="canvas" width="160" height="90" hidden></canvas>
+</main>
+<script>
+const video=document.querySelector('#video'), canvas=document.querySelector('#canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true});
+const $=id=>document.getElementById(id);
+let stream=null, running=false, previous=null, lastMotion=0, raf=0, alarm=false, audio=null, wakeLock=null;
+const now=()=>performance.now();
+function setStatus(s,kind=''){ $('status').textContent=s; $('dot').className='dot '+kind; }
+function soundAlarm(){
+ if(alarm)return; alarm=true; $('silence').disabled=false; document.querySelector('.panel:nth-of-type(2)').classList.add('alert');
+ try{ audio=audio||new (window.AudioContext||window.webkitAudioContext)(); audio.resume(); let osc=audio.createOscillator(), gain=audio.createGain(); osc.type='square';osc.frequency.value=880;gain.gain.value=.18;osc.connect(gain);gain.connect(audio.destination);osc.start(); audio._osc=osc;audio._gain=gain; }
+ catch(e){}
+ if(navigator.vibrate) navigator.vibrate([500,200,500,200,900]);
+}
+function silence(){alarm=false;$('silence').disabled=true;document.querySelector('.panel:nth-of-type(2)').classList.remove('alert');try{if(audio?._osc){audio._osc.stop();audio._osc=null}}catch(e){} if(navigator.vibrate)navigator.vibrate(0);}
+function beepTest(){try{audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume();let o=audio.createOscillator(),g=audio.createGain();o.frequency.value=700;g.gain.value=.15;o.connect(g);g.connect(audio.destination);o.start();o.stop(audio.currentTime+.35)}catch(e){alert('Sound could not start. Check silent mode and volume.');}}
+function analyze(){
+ if(!running)return;
+ if(video.readyState>=2){
+   ctx.drawImage(video,0,0,canvas.width,canvas.height);
+   const data=ctx.getImageData(0,0,canvas.width,canvas.height).data;
+   let changed=0, total=0, step=4*4;
+   if(previous){for(let i=0;i<data.length;i+=step){const d=Math.abs(data[i]-previous[i])+Math.abs(data[i+1]-previous[i+1])+Math.abs(data[i+2]-previous[i+2]);if(d>Number($('sensitivity').value)*3)changed++;total++;}}
+   previous=new Uint8ClampedArray(data);
+   if(total && changed/total>0.012){lastMotion=now();$('last').textContent='Just now';}
+   const elapsed=lastMotion?((now()-lastMotion)/1000):0;
+   $('still').textContent=lastMotion?elapsed.toFixed(1)+' s':'Waiting';
+   if(lastMotion && elapsed>=Number($('threshold').value)){setStatus('No image movement detected','red');soundAlarm();}
+   else setStatus('Monitoring image changes','green');
+ }
+ raf=requestAnimationFrame(analyze);
+}
+async function start(){
+ try{
+  silence(); previous=null; lastMotion=now();
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:360}}});
+  video.srcObject=stream; await video.play(); running=true;
+  $('start').disabled=true;$('stop').disabled=false;setStatus('Camera active — detector running','green');
+  if('wakeLock' in navigator){try{wakeLock=await navigator.wakeLock.request('screen')}catch(e){}}
+  analyze();
+ }catch(e){setStatus('Camera unavailable');alert('Could not start camera: '+e.message+'. Open this app from an HTTPS address and allow camera access.');}
+}
+function stop(){running=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;previous=null;if(wakeLock){wakeLock.release();wakeLock=null}silence();$('start').disabled=false;$('stop').disabled=true;setStatus('Monitoring stopped');$('still').textContent='—';}
+$('start').onclick=start;$('stop').onclick=stop;$('test').onclick=beepTest;$('silence').onclick=silence;
+$('threshold').oninput=e=>$('thresholdVal').textContent=e.target.value;
+$('sensitivity').oninput=e=>$('sensitivityVal').textContent=e.target.value;
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&running)setStatus('App not visible — monitoring may be paused','red');});
+window.addEventListener('pagehide',stop);
+if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
+setInterval(()=>$('clock').textContent=new Date().toLocaleTimeString(),1000);
+</script>
+</body></html>
